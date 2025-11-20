@@ -68,6 +68,61 @@ static int float_cmp(const void *a, const void *b)
 	return (fa > fb) - (fa < fb);
 }
 
+/* ============================================================
+ *  Dump RAW RTT Step Data (CSV format)
+ * ============================================================ */
+static bool csv_step_parser(struct bt_le_cs_subevent_step *local_step,
+                            struct bt_le_cs_subevent_step *peer_step,
+                            void *user_data)
+{
+    if (local_step->mode != BT_HCI_OP_LE_CS_MAIN_MODE_1) {
+        return true;  // ignore non-RTT modes
+    }
+
+    struct bt_hci_le_cs_step_data_mode_1 *l =
+        (struct bt_hci_le_cs_step_data_mode_1 *)local_step->data;
+    struct bt_hci_le_cs_step_data_mode_1 *p =
+        (struct bt_hci_le_cs_step_data_mode_1 *)peer_step->data;
+
+    if (l->packet_rssi == BT_HCI_LE_CS_PACKET_RSSI_NOT_AVAILABLE ||
+        p->packet_rssi == BT_HCI_LE_CS_PACKET_RSSI_NOT_AVAILABLE)
+    {
+        return true; // skip invalid
+    }
+
+    uint32_t *idx = (uint32_t *)user_data;
+
+    LOG_INF("CSV_ROW,%u,%u,%d,%d,%d,%d,%d,%d",
+            (*idx)++,
+            local_step->channel,
+            l->packet_rssi,
+            p->packet_rssi,
+            l->toa_tod_initiator,
+            l->tod_toa_reflector,
+            p->toa_tod_initiator,
+            p->tod_toa_reflector);
+
+    return true;
+}
+
+static void dump_raw_rtt_steps(struct net_buf_simple *local,
+                               struct net_buf_simple *peer)
+{
+    uint32_t idx = 0;
+
+    LOG_INF("CSV_HEADER,step,channel,rssi_local,rssi_peer,toa_l,tod_l,toa_p,tod_p");
+
+    bt_ras_rreq_rd_subevent_data_parse(peer,
+                                       local,
+                                       BT_CONN_LE_CS_ROLE_INITIATOR,
+                                       NULL,          // header cb not needed
+                                       NULL,          // not using subevent-complete cb
+                                       csv_step_parser,
+                                       &idx);
+}
+
+
+
 static void ranging_data_cb(struct bt_conn *conn, uint16_t ranging_counter, int err)
 {
 	ARG_UNUSED(conn);
@@ -88,6 +143,7 @@ static void ranging_data_cb(struct bt_conn *conn, uint16_t ranging_counter, int 
 	}
 
 	LOG_DBG("Ranging data received for ranging counter %d", ranging_counter);
+	dump_raw_rtt_steps(&latest_local_steps, &latest_peer_steps);
 
 	/* This struct is static to avoid putting it on the stack (it's very large) */
 	static cs_de_report_t cs_de_report;
@@ -465,6 +521,7 @@ BT_CONN_CB_DEFINE(conn_cb) = {
 int main(void)
 {
     int err;
+    bool cs_initialized = false;
 
     LOG_DBG("Starting Channel Sounding Initiator Sample");
 
@@ -483,166 +540,198 @@ int main(void)
     }
 
     while (true) {
-        /* Start scanning for a reflector each cycle */
-        err = bt_scan_start(BT_SCAN_TYPE_SCAN_PASSIVE);
-        if (err && err != -EALREADY) {
-            LOG_ERR("Scanning failed to start (err %i)", err);
-            return 0;
-        }
+        /* ------------- CONNECT + ONE-TIME CS INIT PER CONNECTION ------------- */
+        if (!connection) {
+            cs_initialized = false;
 
-        /* Wait until scanner connects to a RAS reflector */
-        k_sem_take(&sem_connected, K_FOREVER);
-		rtt_step_count = 0;
-
-
-        err = bt_conn_set_security(connection, BT_SECURITY_L2);
-        if (err) {
-            LOG_ERR("Failed to encrypt connection (err %d)", err);
-            goto disconnect_and_continue;
-        }
-
-        k_sem_take(&sem_security, K_FOREVER);
-		if (security_status != 0) {
-			LOG_ERR("Security procedure failed (%d), disconnecting", security_status);
-			goto disconnect_and_continue;
-		}
-        static struct bt_gatt_exchange_params mtu_exchange_params = {
-            .func = mtu_exchange_cb
-        };
-
-        bt_gatt_exchange_mtu(connection, &mtu_exchange_params);
-        k_sem_take(&sem_mtu_exchange_done, K_FOREVER);
-
-        err = bt_gatt_dm_start(connection, BT_UUID_RANGING_SERVICE, &discovery_cb, NULL);
-        if (err) {
-            LOG_ERR("Discovery failed (err %d)", err);
-            goto disconnect_and_continue;
-        }
-
-        k_sem_take(&sem_discovery_done, K_FOREVER);
-
-        const struct bt_le_cs_set_default_settings_param default_settings = {
-            .enable_initiator_role = true,
-            .enable_reflector_role = false,
-            .cs_sync_antenna_selection = BT_LE_CS_ANTENNA_SELECTION_OPT_REPETITIVE,
-            .max_tx_power = BT_HCI_OP_LE_CS_MAX_MAX_TX_POWER,
-        };
-
-        err = bt_le_cs_set_default_settings(connection, &default_settings);
-        if (err) {
-            LOG_ERR("Failed to configure default CS settings (err %d)", err);
-            goto disconnect_and_continue;
-        }
-
-        err = bt_ras_rreq_read_features(connection, ras_features_read_cb);
-        if (err) {
-            LOG_ERR("Could not get RAS features from peer (err %d)", err);
-            goto disconnect_and_continue;
-        }
-
-        k_sem_take(&sem_ras_features, K_FOREVER);
-
-        const bool realtime_rd = ras_feature_bits & RAS_FEAT_REALTIME_RD;
-
-        if (realtime_rd) {
-            err = bt_ras_rreq_realtime_rd_subscribe(connection,
-                                                     &latest_peer_steps,
-                                                     ranging_data_cb);
-            if (err) {
-                LOG_ERR("RAS RREQ Real-time ranging data subscribe failed (err %d)", err);
-                goto disconnect_and_continue;
-            }
-        } else {
-            err = bt_ras_rreq_rd_overwritten_subscribe(connection, ranging_data_overwritten_cb);
-            if (err) {
-                LOG_ERR("RAS RREQ ranging data overwritten subscribe failed (err %d)", err);
-                goto disconnect_and_continue;
+            /* Start scanning until we connect to the reflector */
+            err = bt_scan_start(BT_SCAN_TYPE_SCAN_PASSIVE);
+            if (err && err != -EALREADY) {
+                LOG_ERR("Scanning failed to start (err %i)", err);
+                return 0;
             }
 
-            err = bt_ras_rreq_rd_ready_subscribe(connection, ranging_data_ready_cb);
+            /* Wait for connected_cb to fire */
+            k_sem_take(&sem_connected, K_FOREVER);
+            rtt_step_count = 0;
+            latest_distance_valid = false;
+
+            /* --- 1) Security (pair/encrypt) --- */
+            err = bt_conn_set_security(connection, BT_SECURITY_L2);
             if (err) {
-                LOG_ERR("RAS RREQ ranging data ready subscribe failed (err %d)", err);
-                goto disconnect_and_continue;
+                LOG_ERR("Failed to encrypt connection (err %d)", err);
+                goto disconnect_and_retry;
             }
 
-            err = bt_ras_rreq_on_demand_rd_subscribe(connection);
-            if (err) {
-                LOG_ERR("RAS RREQ On-demand ranging data subscribe failed (err %d)", err);
-                goto disconnect_and_continue;
+            k_sem_take(&sem_security, K_FOREVER);
+            if (security_status != 0) {
+                LOG_ERR("Security procedure failed (%d), disconnecting", security_status);
+                goto disconnect_and_retry;
             }
 
-            err = bt_ras_rreq_cp_subscribe(connection);
+            /* --- 2) MTU exchange --- */
+            static struct bt_gatt_exchange_params mtu_exchange_params = {
+                .func = mtu_exchange_cb
+            };
+
+            err = bt_gatt_exchange_mtu(connection, &mtu_exchange_params);
             if (err) {
-                LOG_ERR("RAS RREQ CP subscribe failed (err %d)", err);
-                goto disconnect_and_continue;
+                LOG_ERR("MTU exchange start failed (err %d)", err);
+                goto disconnect_and_retry;
             }
+            k_sem_take(&sem_mtu_exchange_done, K_FOREVER);
+
+            /* --- 3) Service discovery (RAS) --- */
+            err = bt_gatt_dm_start(connection, BT_UUID_RANGING_SERVICE, &discovery_cb, NULL);
+            if (err) {
+                LOG_ERR("Discovery failed (err %d)", err);
+                goto disconnect_and_retry;
+            }
+            k_sem_take(&sem_discovery_done, K_FOREVER);
+
+            /* --- 4) Default CS settings --- */
+            const struct bt_le_cs_set_default_settings_param default_settings = {
+                .enable_initiator_role = true,
+                .enable_reflector_role = false,
+                .cs_sync_antenna_selection = BT_LE_CS_ANTENNA_SELECTION_OPT_REPETITIVE,
+                .max_tx_power = BT_HCI_OP_LE_CS_MAX_MAX_TX_POWER,
+            };
+
+            err = bt_le_cs_set_default_settings(connection, &default_settings);
+            if (err) {
+                LOG_ERR("Failed to configure default CS settings (err %d)", err);
+                goto disconnect_and_retry;
+            }
+
+            /* --- 5) Read RAS features + subscribe --- */
+            err = bt_ras_rreq_read_features(connection, ras_features_read_cb);
+            if (err) {
+                LOG_ERR("Could not get RAS features from peer (err %d)", err);
+                goto disconnect_and_retry;
+            }
+            k_sem_take(&sem_ras_features, K_FOREVER);
+
+            const bool realtime_rd = (ras_feature_bits & RAS_FEAT_REALTIME_RD) != 0;
+
+            if (realtime_rd) {
+                err = bt_ras_rreq_realtime_rd_subscribe(connection,
+                                                        &latest_peer_steps,
+                                                        ranging_data_cb);
+                if (err) {
+                    LOG_ERR("RAS RREQ Real-time ranging data subscribe failed (err %d)", err);
+                    goto disconnect_and_retry;
+                }
+            } else {
+                err = bt_ras_rreq_rd_overwritten_subscribe(connection,
+                                                           ranging_data_overwritten_cb);
+                if (err) {
+                    LOG_ERR("RAS RREQ ranging data overwritten subscribe failed (err %d)", err);
+                    goto disconnect_and_retry;
+                }
+
+                err = bt_ras_rreq_rd_ready_subscribe(connection, ranging_data_ready_cb);
+                if (err) {
+                    LOG_ERR("RAS RREQ ranging data ready subscribe failed (err %d)", err);
+                    goto disconnect_and_retry;
+                }
+
+                err = bt_ras_rreq_on_demand_rd_subscribe(connection);
+                if (err) {
+                    LOG_ERR("RAS RREQ On-demand ranging data subscribe failed (err %d)", err);
+                    goto disconnect_and_retry;
+                }
+
+                err = bt_ras_rreq_cp_subscribe(connection);
+                if (err) {
+                    LOG_ERR("RAS RREQ CP subscribe failed (err %d)", err);
+                    goto disconnect_and_retry;
+                }
+            }
+
+            /* --- 6) CS capabilities --- */
+            err = bt_le_cs_read_remote_supported_capabilities(connection);
+            if (err) {
+                LOG_ERR("Failed to exchange CS capabilities (err %d)", err);
+                goto disconnect_and_retry;
+            }
+            k_sem_take(&sem_remote_capabilities_obtained, K_FOREVER);
+
+            /* --- 7) Create CS config --- */
+            struct bt_le_cs_create_config_params config_params = {
+                .id = CS_CONFIG_ID,
+                .main_mode_type = BT_CONN_LE_CS_MAIN_MODE_1,
+                .sub_mode_type = BT_CONN_LE_CS_SUB_MODE_UNUSED,
+                .min_main_mode_steps = 1,
+                .max_main_mode_steps = 1,
+                .main_mode_repetition = 0,
+                .mode_0_steps = NUM_MODE_0_STEPS,
+                .role = BT_CONN_LE_CS_ROLE_INITIATOR,
+                .rtt_type = BT_CONN_LE_CS_RTT_TYPE_AA_ONLY,
+                .cs_sync_phy = BT_CONN_LE_CS_SYNC_1M_PHY,
+                .channel_map_repetition = 1,
+                .channel_selection_type = BT_CONN_LE_CS_CHSEL_TYPE_3B,
+                .ch3c_shape = BT_CONN_LE_CS_CH3C_SHAPE_HAT,
+                .ch3c_jump = 1,
+            };
+
+            bt_le_cs_set_valid_chmap_bits(config_params.channel_map);
+
+            err = bt_le_cs_create_config(connection, &config_params,
+                                         BT_LE_CS_CREATE_CONFIG_CONTEXT_LOCAL_AND_REMOTE);
+            if (err) {
+                LOG_ERR("Failed to create CS config (err %d)", err);
+                goto disconnect_and_retry;
+            }
+            k_sem_take(&sem_config_created, K_FOREVER);
+
+            /* --- 8) Enable CS security --- */
+            err = bt_le_cs_security_enable(connection);
+            if (err) {
+                LOG_ERR("Failed to start CS Security (err %d)", err);
+                goto disconnect_and_retry;
+            }
+            k_sem_take(&sem_cs_security_enabled, K_FOREVER);
+
+            /* --- 9) Set procedure parameters (once per connection) --- */
+            const struct bt_le_cs_set_procedure_parameters_param procedure_params = {
+                .config_id = CS_CONFIG_ID,
+                .max_procedure_len = 200,
+                .min_procedure_interval = realtime_rd ? 5 : 10,
+                .max_procedure_interval = realtime_rd ? 5 : 10,
+                .max_procedure_count = 1,
+                .min_subevent_len = 30000,
+                .max_subevent_len = 30000,
+                .tone_antenna_config_selection = BT_LE_CS_TONE_ANTENNA_CONFIGURATION_A1_B1,
+                .phy = BT_LE_CS_PROCEDURE_PHY_1M,
+                .tx_power_delta = 0x80,
+                .preferred_peer_antenna = BT_LE_CS_PROCEDURE_PREFERRED_PEER_ANTENNA_1,
+                .snr_control_initiator = BT_LE_CS_SNR_CONTROL_NOT_USED,
+                .snr_control_reflector = BT_LE_CS_SNR_CONTROL_NOT_USED,
+            };
+
+            err = bt_le_cs_set_procedure_parameters(connection, &procedure_params);
+            if (err) {
+                LOG_ERR("Failed to set procedure parameters (err %d)", err);
+                goto disconnect_and_retry;
+            }
+
+            cs_initialized = true;
+        } /* end: if (!connection) */
+
+        if (!cs_initialized) {
+            /* Should only happen if init failed but we didn't disconnect for some reason */
+            goto disconnect_and_retry;
         }
 
-        err = bt_le_cs_read_remote_supported_capabilities(connection);
-        if (err) {
-            LOG_ERR("Failed to exchange CS capabilities (err %d)", err);
-            goto disconnect_and_continue;
-        }
+        /* ----------------- ONE RTT CYCLE ON EXISTING CONNECTION ----------------- */
 
-        k_sem_take(&sem_remote_capabilities_obtained, K_FOREVER);
-
-        struct bt_le_cs_create_config_params config_params = {
-            .id = CS_CONFIG_ID,
-            .main_mode_type = BT_CONN_LE_CS_MAIN_MODE_1,
-            .sub_mode_type = BT_CONN_LE_CS_SUB_MODE_UNUSED,
-            .min_main_mode_steps = 2,
-            .max_main_mode_steps = 5,
-            .main_mode_repetition = 0,
-            .mode_0_steps = NUM_MODE_0_STEPS,
-            .role = BT_CONN_LE_CS_ROLE_INITIATOR,
-            .rtt_type = BT_CONN_LE_CS_RTT_TYPE_AA_ONLY,
-            .cs_sync_phy = BT_CONN_LE_CS_SYNC_1M_PHY,
-            .channel_map_repetition = 3,
-            .channel_selection_type = BT_CONN_LE_CS_CHSEL_TYPE_3B,
-            .ch3c_shape = BT_CONN_LE_CS_CH3C_SHAPE_HAT,
-            .ch3c_jump = 2,
-        };
-
-        bt_le_cs_set_valid_chmap_bits(config_params.channel_map);
-
-        err = bt_le_cs_create_config(connection, &config_params,
-                                     BT_LE_CS_CREATE_CONFIG_CONTEXT_LOCAL_AND_REMOTE);
-        if (err) {
-            LOG_ERR("Failed to create CS config (err %d)", err);
-            goto disconnect_and_continue;
-        }
-
-        k_sem_take(&sem_config_created, K_FOREVER);
-
-        err = bt_le_cs_security_enable(connection);
-        if (err) {
-            LOG_ERR("Failed to start CS Security (err %d)", err);
-            goto disconnect_and_continue;
-        }
-
-        k_sem_take(&sem_cs_security_enabled, K_FOREVER);
-
-        const struct bt_le_cs_set_procedure_parameters_param procedure_params = {
-            .config_id = CS_CONFIG_ID,
-            .max_procedure_len = 1000,
-            .min_procedure_interval = realtime_rd ? 5 : 10,
-            .max_procedure_interval = realtime_rd ? 5 : 10,
-            .max_procedure_count = 1, 
-            .min_subevent_len = 60000,
-            .max_subevent_len = 60000,
-            .tone_antenna_config_selection = BT_LE_CS_TONE_ANTENNA_CONFIGURATION_A1_B1,
-            .phy = BT_LE_CS_PROCEDURE_PHY_1M,
-            .tx_power_delta = 0x80,
-            .preferred_peer_antenna = BT_LE_CS_PROCEDURE_PREFERRED_PEER_ANTENNA_1,
-            .snr_control_initiator = BT_LE_CS_SNR_CONTROL_NOT_USED,
-            .snr_control_reflector = BT_LE_CS_SNR_CONTROL_NOT_USED,
-        };
-
-        err = bt_le_cs_set_procedure_parameters(connection, &procedure_params);
-        if (err) {
-            LOG_ERR("Failed to set procedure parameters (err %d)", err);
-            goto disconnect_and_continue;
-        }
+        /* Reset per-cycle state */
+        rtt_step_count = 0;
+        latest_distance_valid = false;
+        net_buf_simple_reset(&latest_local_steps);
+        net_buf_simple_reset(&latest_peer_steps);
+        most_recent_local_ranging_counter = PROCEDURE_COUNTER_NONE;
+        dropped_ranging_counter = PROCEDURE_COUNTER_NONE;
 
         struct bt_le_cs_procedure_enable_param params = {
             .config_id = CS_CONFIG_ID,
@@ -652,30 +741,38 @@ int main(void)
         err = bt_le_cs_procedure_enable(connection, &params);
         if (err) {
             LOG_ERR("Failed to enable CS procedures (err %d)", err);
-            goto disconnect_and_continue;
+            goto disconnect_and_retry;
         }
 
-		/* Wait until one CS burst has produced a full report */
-		k_sem_take(&sem_cycle_done, K_FOREVER);
+        /* Wait until callbacks say the cycle is done */
+        if (k_sem_take(&sem_cycle_done, K_SECONDS(2))) {
+            LOG_WRN("Timeout waiting for CS cycle, disconnecting");
+            goto disconnect_and_retry;
+        }
 
-		if (latest_distance_valid) {
-			static uint32_t cycle_idx;
-			cycle_idx++;
-			for (uint8_t ap = 0; ap < latest_n_ap; ap++) {
-				double rtt_val = (double)latest_distance_estimates[ap].rtt;
+        if (latest_distance_valid) {
+            static uint32_t cycle_idx;
+            cycle_idx++;
 
-				LOG_INF("CS_CYCLE %u AP %u RTT=%f STEPS=%u",
-						(unsigned int)cycle_idx,
-						ap,
-						(double)latest_distance_estimates[ap].rtt,
-						rtt_step_count);
+            for (uint8_t ap = 0; ap < latest_n_ap; ap++) {
+                // LOG_INF("CS_CYCLE %u AP %u RTT=%f STEPS=%u",
+                //         (unsigned int)cycle_idx,
+                //         ap,
+                //         (double)latest_distance_estimates[ap].rtt,
+                //         rtt_step_count);
+				LOG_INF("%u, %f",
+					(unsigned int)cycle_idx,
+					(double)latest_distance_estimates[ap].rtt
+				);
+            }
+            latest_distance_valid = false;
+        }
 
-			}
-			latest_distance_valid = false;
-		}
+        /* Wait 5 seconds before the next RTT burst */
+        k_sleep(K_SECONDS(3));
+        continue;
 
-
-disconnect_and_continue:
+disconnect_and_retry:
         if (connection) {
             err = bt_conn_disconnect(connection, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
             if (err) {
@@ -692,3 +789,4 @@ disconnect_and_continue:
 
     return 0;
 }
+
